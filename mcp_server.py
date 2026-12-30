@@ -27,7 +27,14 @@ from screens.animations import (
     get_selected_animation,
     get_animation_list,
 )
-from screens.download import get_settings as get_download_settings
+from screens.controls import select_animation as select_animation_ui, set_checkbox, set_slider
+from screens.download import (
+    get_settings as get_download_settings,
+    resolve_format,
+    save_download,
+    set_option,
+)
+from screens.safety import SafetyError, validate_upload_path
 from screens.upload import get_status as get_upload_status
 
 MIXAMO_URL = "https://www.mixamo.com"
@@ -151,17 +158,10 @@ async def list_animations(query: str = "") -> str:
 async def select_animation(animation_id: str) -> str:
     """Select an animation by its numeric ID (must be visible on the current page)."""
     page = await _get_page()
-    clicked = await page.evaluate(f"""() => {{
-        for (const img of document.querySelectorAll('.product-animation .product-image img')) {{
-            if (img.src.includes('/motions/{animation_id}/')) {{
-                img.closest('.product-animation').click();
-                return true;
-            }}
-        }}
-        return false;
-    }}""")
-    if not clicked:
-        return f"Animation id={animation_id} not found on current page. Use list_animations first."
+    try:
+        select_animation_ui(page, animation_id)
+    except (ValueError, RuntimeError) as exc:
+        return f"Animation id={animation_id} not selected: {exc}"
     await page.wait_for_load_state("networkidle")
     return f"Selected animation id={animation_id}"
 
@@ -179,14 +179,10 @@ async def set_param(name: str, value: str) -> str:
 
     if name in CHECKBOX_PARAMS:
         bool_val = value.lower() in ("true", "1", "yes", "on")
-        current = await page.evaluate(
-            f"() => {{ const el = document.querySelector('input[name=\"{name}\"]');"
-            f" return el ? el.checked : null; }}"
-        )
-        if current is None:
-            return f"Checkbox '{name}' not found — is an animation selected?"
-        if current != bool_val:
-            await page.click(f'input[name="{name}"] + span, label:has(input[name="{name}"])')
+        try:
+            set_checkbox(page, name, bool_val)
+        except RuntimeError as exc:
+            return f"Checkbox '{name}' not available — is an animation selected? ({exc})"
         return f"{name} = {bool_val}"
 
     if name in SLIDER_PARAMS:
@@ -194,14 +190,10 @@ async def set_param(name: str, value: str) -> str:
             int_val = int(value)
         except ValueError:
             return f"Expected integer for '{name}', got '{value}'"
-        await page.evaluate(f"""() => {{
-            const el = document.querySelector('input.animation-slider-value[name="{name}"]');
-            if (!el) return;
-            const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set;
-            setter.call(el, '{int_val}');
-            el.dispatchEvent(new Event('input', {{ bubbles: true }}));
-            el.dispatchEvent(new Event('change', {{ bubbles: true }}));
-        }}""")
+        try:
+            set_slider(page, name, int_val)
+        except ValueError as exc:
+            return str(exc)
         return f"{name} = {int_val}"
 
     return f"Unknown param '{name}'. Checkboxes: inplace, mirror. Sliders: overdrive, arm-space, trim"
@@ -209,14 +201,13 @@ async def set_param(name: str, value: str) -> str:
 
 @mcp.tool()
 async def upload_character(file_path: str) -> str:
-    """Upload a character file (.fbx, .obj, or .zip) to the Mixamo Auto-Rigger."""
-    page = await _get_page()
-    p = Path(file_path)
-    if not p.exists():
-        return f"File not found: {file_path}"
-    if p.suffix.lower() not in (".fbx", ".obj", ".zip"):
-        return f"Unsupported format '{p.suffix}'. Use .fbx, .obj, or .zip."
+    """Upload a character file (.fbx or .obj) to the Mixamo Auto-Rigger."""
+    try:
+        src = validate_upload_path(file_path)
+    except SafetyError as exc:
+        return f"Upload rejected: {exc}"
 
+    page = await _get_page()
     html = await page.content()
     if "autorig-modal" not in html:
         await page.click('button:has-text("Upload Character")')
@@ -225,8 +216,8 @@ async def upload_character(file_path: str) -> str:
     async with page.expect_file_chooser() as fc_info:
         await page.click('a:has-text("Select character file")')
     fc = await fc_info.value
-    await fc.set_files(str(p))
-    return f"Upload started: {p.name} — call status() to track progress"
+    await fc.set_files(str(src))
+    return f"Upload started: {src.name} — call status() to track progress"
 
 
 @mcp.tool()
@@ -241,15 +232,12 @@ async def download_animation(
     format: fbx | fbx_ascii | fbx_unity | fbx_7.4 | fbx_6.1 | collada
     skin: include skin mesh
     fps: frames per second
+    Output is confined to the project root and capped at 10 MB (F-04).
     """
-    FORMAT_MAP = {
-        "fbx":       "fbx7_2019",
-        "fbx_ascii": "fbx7_2019_ascii",
-        "fbx_unity": "fbx7_unity",
-        "fbx_7.4":   "fbx7_2014",
-        "fbx_6.1":   "fbx6",
-        "collada":   "dae_mixamo",
-    }
+    try:
+        fmt = resolve_format(format)
+    except SafetyError as exc:
+        return f"Download rejected: {exc}"
 
     page = await _get_page()
     html = await page.content()
@@ -257,26 +245,17 @@ async def download_animation(
         await page.click(".sidebar-header button.btn-primary")
         await page.wait_for_selector(".modal-footer button.btn-default", timeout=10_000)
 
-    async def _set_select(index: int, value: str):
-        await page.evaluate(f"""() => {{
-            const sel = document.querySelectorAll('.asset-download-modal select')[{index}];
-            if (!sel) return;
-            const setter = Object.getOwnPropertyDescriptor(window.HTMLSelectElement.prototype, 'value').set;
-            setter.call(sel, '{value}');
-            sel.dispatchEvent(new Event('change', {{ bubbles: true }}));
-        }}""")
+    set_option(page, 0, fmt)
+    set_option(page, 1, "true" if skin else "false")
+    set_option(page, 2, str(fps))
 
-    await _set_select(0, FORMAT_MAP.get(format, format))
-    await _set_select(1, "true" if skin else "false")
-    await _set_select(2, str(fps))
-
-    p = Path(output_path)
-    p.parent.mkdir(parents=True, exist_ok=True)
     async with page.expect_download(timeout=60_000) as dl_info:
         await page.click(".modal-footer button.btn-primary")
-    dl = await dl_info.value
-    await dl.save_as(str(p))
-    return f"Saved: {p}"
+    try:
+        saved = save_download(dl_info.value, output_path)
+    except SafetyError as exc:
+        return f"Download rejected: {exc}"
+    return f"Saved: {saved}"
 
 
 @mcp.tool()

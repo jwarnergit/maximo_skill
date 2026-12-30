@@ -1,10 +1,11 @@
 import re
-from pathlib import Path
 from bs4 import BeautifulSoup
+
+from screens.safety import SafetyError, validate_upload_path
 
 SCREEN_ID = "upload"
 
-ACCEPTED_FORMATS = ["fbx", "obj", "zip"]
+ACCEPTED_FORMATS = ["fbx", "obj"]
 
 _OPEN_BUTTON = 'button:has-text("Upload Character")'
 _SELECT_LINK = 'a:has-text("Select character file")'
@@ -61,11 +62,10 @@ def close(page):
 
 
 def upload_file(page, path: str):
-    p = Path(path)
-    if not p.exists():
-        raise FileNotFoundError(f"File not found: {path}")
-    if p.suffix.lower() not in (".fbx", ".obj", ".zip"):
-        raise ValueError(f"Unsupported format '{p.suffix}'. Use fbx, obj, or zip.")
+    try:
+        src = validate_upload_path(path)
+    except SafetyError as exc:
+        raise ValueError(str(exc)) from None
 
     if "autorig-modal" not in page.content():
         page.click(_OPEN_BUTTON)
@@ -73,4 +73,4 @@ def upload_file(page, path: str):
 
     with page.expect_file_chooser() as fc_info:
         page.click(_SELECT_LINK)
-    fc_info.value.set_files(str(p))
+    fc_info.value.set_files(str(src))
