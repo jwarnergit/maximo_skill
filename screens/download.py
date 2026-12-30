@@ -1,5 +1,6 @@
-from pathlib import Path
 from bs4 import BeautifulSoup
+
+from screens.safety import SafetyError, save_download
 
 SCREEN_ID = "download"
 
@@ -33,18 +34,39 @@ def open_modal(page):
         page.wait_for_selector(_CANCEL_BUTTON, timeout=10_000)
 
 
+def resolve_format(value: str) -> str:
+    """Map a public format key (or internal value) to a Mixamo option value.
+
+    Anything outside the fixed table is rejected, so caller input never
+    reaches the page as an arbitrary string (F-02).
+    """
+    key = (value or "").strip().lower()
+    if key in FORMAT_OPTIONS:
+        return FORMAT_OPTIONS[key]
+    if key in {item.lower() for item in FORMAT_OPTIONS.values()}:
+        return key
+    raise SafetyError(
+        f"Unsupported format '{value}'. Choose from: {', '.join(FORMAT_OPTIONS)}"
+    )
+
+
 def set_option(page, index: int, value: str):
-    page.evaluate(f"""() => {{
-        const sel = document.querySelectorAll('.asset-download-modal select')[{index}];
-        if (!sel) return;
-        const setter = Object.getOwnPropertyDescriptor(window.HTMLSelectElement.prototype, 'value').set;
-        setter.call(sel, '{value}');
-        sel.dispatchEvent(new Event('change', {{ bubbles: true }}));
-    }}""")
+    # value is passed to the browser as an argument, never interpolated into JS
+    page.evaluate(
+        """(index, value) => {
+            const sel = document.querySelectorAll('.asset-download-modal select')[index];
+            if (!sel) return;
+            const setter = Object.getOwnPropertyDescriptor(window.HTMLSelectElement.prototype, 'value').set;
+            setter.call(sel, value);
+            sel.dispatchEvent(new Event('change', { bubbles: true }));
+        }""",
+        index,
+        value,
+    )
 
 
 def set_format(page, value: str):
-    set_option(page, _SELECT_FORMAT, FORMAT_OPTIONS.get(value, value))
+    set_option(page, _SELECT_FORMAT, resolve_format(value))
 
 
 def set_skin(page, value: bool):
@@ -52,16 +74,13 @@ def set_skin(page, value: bool):
 
 
 def set_fps(page, value: int):
-    set_option(page, _SELECT_FPS, str(value))
+    set_option(page, _SELECT_FPS, str(int(value)))
 
 
 def confirm(page, output_path: str):
-    p = Path(output_path)
-    p.parent.mkdir(parents=True, exist_ok=True)
     with page.expect_download(timeout=60_000) as dl_info:
         page.click(_CONFIRM_BUTTON)
-    dl_info.value.save_as(str(p))
-    return str(p)
+    return str(save_download(dl_info.value, output_path))
 
 
 def get_settings(html: str, page=None) -> dict:
