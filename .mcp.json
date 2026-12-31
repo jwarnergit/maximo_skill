@@ -1,8 +1,8 @@
 {
   "mcpServers": {
     "mixamo": {
-      "command": "python",
-      "args": ["C:\\Users\\vital\\Projects\\mixamo-mcp\\mcp_server.py"]
+      "command": "C:\\dev\\game\\utils\\mixamo_project\\.venv\\Scripts\\python.exe",
+      "args": ["C:\\dev\\game\\utils\\mixamo_project\\mcp_server.py"]
     }
   }
 }
